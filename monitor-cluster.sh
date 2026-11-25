@@ -700,8 +700,11 @@ start_port_forward() {
             echo "Port-forward is ready"
             return 0
         fi
+        # kubectl exited (e.g. cluster agent disconnected): stop waiting
+        kill -0 "$PF_PID" 2>/dev/null || break
     done
-    
+
+    kill -0 "$PF_PID" 2>/dev/null || wait "$PF_PID" 2>/dev/null || true
     echo "Error: Port-forward failed to start. Check /tmp/pf-redis.log"
     cat /tmp/pf-redis.log 2>/dev/null
     return 1

@@ -256,6 +256,9 @@ it that way — this repository is public.
   `access_control:blacklisted_domains` set (domain and every subdomain —
   `banned_domain_for` mirrors the gateway's suffix rule), and active users
   caught by a domain ban. Temporary `throttle:*` blocks stay in `throttled`.
+- The auto port-forward stops waiting as soon as kubectl exits and prints
+  `/tmp/pf-redis.log`, so API errors (e.g. `cluster agent disconnected` —
+  the cluster is unreachable, not Redis) show up instead of an empty log.
 - Never print raw `rate:*` / `user:priority:*` key names: they contain users'
   API tokens. Show only prefixes or resolved e-mails. Never commit e-mails,
   banned domains, or user counts.
