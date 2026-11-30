@@ -6,6 +6,14 @@ import threading
 import time
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def isolated_failure_log(tmp_path, monkeypatch):
+    """Probes log failures; never let a test write to ~/.blablador_watchdog."""
+    path = tmp_path / "failures.jsonl"
+    monkeypatch.setattr("main.FAILURE_LOG_PATH", str(path))
+    return path
+
 from main import (
     detect_model_type,
     get_video_response,
@@ -856,6 +864,8 @@ class TestDecisionModels:
         assert payload["state"] == {"text": "The word is potato."}
         question = payload["questions"]["word"]
         assert question["type"] == "choice"
+        assert question["instructions"] == "Which word does the text say?"
+        assert "question" not in question
         assert set(question["criteria"]) == {"potato", "quark"}
 
     def test_wrong_choice_fails_even_with_a_200(self):
@@ -1245,3 +1255,40 @@ class TestCommandDrivenGeometryModels:
 
         assert ok is False
         assert response == "An error occurred: Not a geometry command response"
+
+
+class TestFailureLog:
+    """Failures used to survive only as a 200-char reason with no model type."""
+
+    def make_client(self, *responses):
+        client = mock_openai_client()
+        client.chat.completions.create = MagicMock(side_effect=list(responses))
+        return client
+
+    def test_failed_probe_is_logged_with_type_and_endpoint(self, isolated_failure_log):
+        import main
+        client = self.make_client(WrongWordResponse())
+        with patch("main.client", client), patch("main.ENDPOINTS", [rerank_endpoint()]):
+            check_model("alias-fast", "potato", "Give me ONLY a word.", 0)
+
+        entries = main.read_failure_log()
+        assert len(entries) == 1
+        entry = entries[0]
+        assert entry["model"] == "alias-fast"
+        assert entry["type"] == "chat"
+        assert entry["reason"] == "Wrong output: rabbit"
+        assert entry["run"] == main.RUN_ID
+        assert entry["endpoint"] == rerank_endpoint()["name"]
+
+    def test_log_keeps_more_than_the_report_but_strips_base64(self, isolated_failure_log):
+        import main
+        main.log_failure("alias-x", 0, "Wrong output: data:image/jpeg;base64," + "A" * 5000 + " tail " + "y" * 600, 1.0, "chat")
+        reason = main.read_failure_log()[0]["reason"]
+        assert "data:image/jpeg;base64,<5000 chars>" in reason
+        assert "y" * 600 in reason  # beyond the report's 200-char cap
+
+    def test_reader_returns_only_the_requested_run(self, isolated_failure_log):
+        import main
+        main.log_failure("m", 0, "boom", None, "chat")
+        assert main.read_failure_log(run="other-run") == []
+        assert len(main.read_failure_log()) == 1

@@ -856,7 +856,7 @@ SPEECH_INPUT = "potato"
 DECISION_STATE = "The word is potato."
 DECISION_QUESTION = {
     "type": "choice",
-    "question": "Which word does the text say?",
+    "instructions": "Which word does the text say?",
     "criteria": {"potato": "the word potato", "quark": "the word quark"},
 }
 # Magic numbers of the formats the generators return; a 200 with anything else

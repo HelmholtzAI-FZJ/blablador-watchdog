@@ -23,6 +23,8 @@ edit — Alex asked for this explicitly, so stop asking.
   so and leave the proposed text for the user — do not report the doc as
   updated.
 
+The CLEF probe uses the SystemOne question field `instructions`. Native vLLM rejects the legacy `question` field with HTTP 400.
+
 ## What lives here
 
 | File | Role |
@@ -189,6 +191,18 @@ accepts that as a last resort, truncated to 500 chars.
   metrics-DB queries by row id, not by timestamp: `timestamp` is ISO-8601 with
   a `T` separator, so `timestamp > datetime('now','-30 minutes')` matches every
   row of the same day.
+
+## Failure log (for debugging)
+
+Every failed probe (wrong output, HTTP error, timeout, crash with traceback)
+appends one JSON line to `~/.blablador_watchdog/failures.jsonl`
+(`BLABLADOR_FAILURE_LOG` overrides): `run`, `time`, `endpoint`, `model`,
+detected `type`, `elapsed_s`, and `reason` capped at 4000 chars with base64
+data URLs replaced by `<N chars>`. `python3 main.py --failures` prints the
+latest run's entries — that output is what Alex pastes to an agent to fix
+probes. Logging happens in `check_model()` and both `check_one()` timeout
+paths, and must never raise. Tests redirect the path with an autouse fixture;
+keep it that way so the suite never writes to the home directory.
 
 ## Tests
 
