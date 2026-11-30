@@ -5,6 +5,7 @@ import os
 import threading
 import time
 import random
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Tuple, List, Dict
@@ -34,6 +35,17 @@ SLOW_REASONING_MODEL_TIMEOUT = 200.0
 # into either. Measured: FLUX aliases answered the chat probe with an 868 KB
 # data:image/jpeg payload.
 MAX_ERROR_REASON_CHARS = 200
+
+# Failure log: one JSON line per failed probe, with the detected model type,
+# endpoint and a reason far longer than the report's 200 chars, so a run's
+# failures can be handed to someone (or Claude) to debug.
+# `python3 main.py --failures` prints the latest run's entries.
+DEFAULT_FAILURE_LOG_PATH = os.path.expanduser("~/.blablador_watchdog/failures.jsonl")
+FAILURE_LOG_PATH = os.environ.get("BLABLADOR_FAILURE_LOG", DEFAULT_FAILURE_LOG_PATH)
+MAX_FAILURE_LOG_DETAIL_CHARS = 4000
+RUN_ID = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+_failure_log_lock = threading.Lock()
+_DATA_URL_RE = re.compile(r"(data:[\w/+.-]+;base64,)([A-Za-z0-9+/=]{64,})")
 
 # Model list from the previous run, so a model that disappears from the
 # gateway catalog can be reported.
@@ -1110,11 +1122,72 @@ def shorten_error(reason: str, limit: int = MAX_ERROR_REASON_CHARS) -> str:
     return f"{text[:limit]}… [+{len(text) - limit} chars dropped]"
 
 
+def _endpoint_label(endpoint_id: int) -> str:
+    if endpoint_id < len(ENDPOINTS):
+        return ENDPOINTS[endpoint_id].get("name", f"Endpoint-{endpoint_id}")
+    return f"Endpoint-{endpoint_id}"
+
+
+def log_failure(model, endpoint_id: int, reason, elapsed=None, model_type=None) -> None:
+    """Append one failed probe to the failure log; never raise into the probe."""
+    try:
+        if model_type is None:
+            model_type = detect_model_type(model, endpoint_id)
+    except Exception as exc:  # detection itself failing is worth logging too
+        model_type = f"unknown ({exc!r})"
+    detail = _DATA_URL_RE.sub(lambda m: f"{m.group(1)}<{len(m.group(2))} chars>", str(reason))
+    entry = {
+        "run": RUN_ID,
+        "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "endpoint": _endpoint_label(endpoint_id),
+        "model": model,
+        "type": model_type,
+        "elapsed_s": round(elapsed, 2) if elapsed is not None else None,
+        "reason": shorten_error(detail, MAX_FAILURE_LOG_DETAIL_CHARS),
+    }
+    try:
+        path = Path(FAILURE_LOG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _failure_log_lock, path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def read_failure_log(run: Optional[str] = None, path: Optional[str] = None) -> List[dict]:
+    """Entries of one run (default: the most recent run in the log)."""
+    try:
+        lines = Path(path or FAILURE_LOG_PATH).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    entries = []
+    for line in lines:
+        try:
+            entries.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    if not entries:
+        return []
+    run = run or entries[-1].get("run")
+    return [e for e in entries if e.get("run") == run]
+
+
 def check_model(model, word, prompt, endpoint_id: int = 0):
-    """Probe a model, keeping the failure reason short enough to report."""
-    ok, response, tokens_used = _probe_model(model, word, prompt, endpoint_id)
+    """Probe a model, keeping the failure reason short enough to report.
+
+    The full reason (up to MAX_FAILURE_LOG_DETAIL_CHARS) goes to the failure log.
+    """
+    start = time.monotonic()
+    try:
+        ok, response, tokens_used = _probe_model(model, word, prompt, endpoint_id)
+    except Exception as exc:
+        import traceback
+        log_failure(model, endpoint_id, f"Probe crashed: {exc!r}\n{traceback.format_exc()}",
+                    time.monotonic() - start)
+        raise
     if ok:
         return ok, response, tokens_used
+    log_failure(model, endpoint_id, response, time.monotonic() - start)
     return False, shorten_error(str(response)), tokens_used
 
 
@@ -1393,6 +1466,7 @@ class WatchdogApp(App):
                 )
             except asyncio.TimeoutError:
                 elapsed = time.monotonic() - start
+                log_failure(model, endpoint_id, f"Timeout after {timeout:g}s", elapsed)
                 return model, endpoint_id, False, f"Timeout after {timeout:g}s", elapsed, None
             elapsed = time.monotonic() - start
             return model, endpoint_id, ok, response, elapsed, tokens_used
@@ -1494,6 +1568,7 @@ async def run_quiet():
             )
         except asyncio.TimeoutError:
             elapsed = time.monotonic() - start
+            log_failure(model, endpoint_id, f"Timeout after {timeout:g}s", elapsed)
             return model, endpoint_name, False, f"Timeout after {timeout:g}s", elapsed, None
         elapsed = time.monotonic() - start
         return model, endpoint_name, ok, response, elapsed, tokens_used
@@ -1548,7 +1623,15 @@ async def run_quiet():
 
 if __name__ == "__main__":
     import sys
-    if any(arg in ("--quiet", "-q") for arg in sys.argv[1:]):
+    if "--failures" in sys.argv[1:]:
+        entries = read_failure_log()
+        if not entries:
+            print(f"No failures logged in {FAILURE_LOG_PATH}")
+        else:
+            print(f"# Failures of run {entries[0]['run']} ({len(entries)}) from {FAILURE_LOG_PATH}")
+            for entry in entries:
+                print(json.dumps(entry, ensure_ascii=False))
+    elif any(arg in ("--quiet", "-q") for arg in sys.argv[1:]):
         asyncio.run(run_quiet())
     else:
         WatchdogApp().run()
