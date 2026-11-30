@@ -1292,3 +1292,100 @@ class TestFailureLog:
         main.log_failure("m", 0, "boom", None, "chat")
         assert main.read_failure_log(run="other-run") == []
         assert len(main.read_failure_log()) == 1
+
+
+class StallingStream:
+    """Sends `chunks` content chunks, then blocks until released (a hung vLLM)."""
+
+    def __init__(self, release, chunks=0):
+        self.release = release
+        self.chunks = chunks
+
+    def __iter__(self):
+        for _ in range(self.chunks):
+            yield ChatChunk(content="pot", finish_reason=None)
+        self.release.wait(10)
+        return
+
+
+class TestTimeoutsSayWhereTheProbeStalled:
+    """2026-11-30: four hung Booster models logged only 'Timeout after 200s'.
+
+    The log must tell a backend that never answered from one that stalled
+    mid-stream, and keep the probe's trace.
+    """
+
+    def run_timed_out_probe(self, stream):
+        import main
+        client = mock_openai_client()
+        client.chat.completions.create = MagicMock(return_value=stream)
+        endpoint = rerank_endpoint()
+        models = [("alias-fast", 0)]
+
+        async def scenario():
+            with patch("main.client", client), patch("main.ENDPOINTS", [endpoint]), \
+                    patch("main.get_all_models_from_endpoints", return_value=models), \
+                    patch("main.model_timeout", return_value=0.3), \
+                    patch("main.record_metric", new=MagicMock(side_effect=lambda *a, **k: asyncio.sleep(0))), \
+                    patch("main.load_model_state", return_value=[]), \
+                    patch("main.save_model_state"):
+                await main.run_quiet()
+
+        asyncio.run(scenario())
+        stream.release.set()
+        entries = main.read_failure_log()
+        assert len(entries) == 1
+        return entries[0]
+
+    def test_no_chunk_at_all_is_reported_as_headers_without_stream(self):
+        entry = self.run_timed_out_probe(StallingStream(threading.Event()))
+        assert entry["reason"] == (
+            "Timeout after 0.3s: headers received, but no stream chunk ever arrived"
+        )
+        assert entry["trace"]["chunks"] == 0
+        assert any("chat request sent (max_tokens=30)" in e for e in entry["trace"]["events"])
+
+    def test_stall_mid_stream_reports_chunks_and_partial_content(self):
+        entry = self.run_timed_out_probe(StallingStream(threading.Event(), chunks=2))
+        assert entry["reason"].startswith("Timeout after 0.3s: stream stalled after 2 chunk(s)")
+        assert "'potpot'" in entry["reason"]
+        assert entry["trace"]["content_so_far"] == "potpot"
+
+    def test_late_answer_of_a_timed_out_probe_is_not_logged_twice(self):
+        import main
+        entry = self.run_timed_out_probe(StallingStream(threading.Event()))
+        time.sleep(0.3)  # abandoned thread finishes with a wrong/empty answer
+        assert main.read_failure_log() == [entry]
+
+
+class TestProbeConcurrencyCap:
+    """Starting all ~80 probes at once broke TLS handshakes at the gateway."""
+
+    def test_no_more_than_30_probes_in_flight(self):
+        import main
+        lock = threading.Lock()
+        state = {"now": 0, "peak": 0}
+
+        def fake_check(model, word, prompt, endpoint_id):
+            with lock:
+                state["now"] += 1
+                state["peak"] = max(state["peak"], state["now"])
+            time.sleep(0.05)
+            with lock:
+                state["now"] -= 1
+            return True, "potato", 1
+
+        models = [(f"m{i}", 0) for i in range(75)]
+
+        async def scenario():
+            with patch("main.check_model", fake_check), \
+                    patch("main.ENDPOINTS", [rerank_endpoint()]), \
+                    patch("main.get_all_models_from_endpoints", return_value=models), \
+                    patch("main.record_metric", new=MagicMock(side_effect=lambda *a, **k: asyncio.sleep(0))), \
+                    patch("main.load_model_state", return_value=[]), \
+                    patch("main.save_model_state"):
+                await main.run_quiet()
+
+        asyncio.run(scenario())
+        assert main.MAX_CONCURRENT_PROBES == 30
+        assert state["peak"] == 30

@@ -204,6 +204,20 @@ probes. Logging happens in `check_model()` and both `check_one()` timeout
 paths, and must never raise. Tests redirect the path with an autouse fixture;
 keep it that way so the suite never writes to the home directory.
 
+Each entry also carries a `trace` (`ProbeTrace`): retry attempts with their
+exceptions, `chat request sent`, `response headers received`, chunk count,
+first/last chunk time, partial content and reasoning size. A timeout reason
+names where the probe stopped — `headers received, but no stream chunk ever
+arrived` (hung vLLM behind the gateway: what the four STUCK Booster models did
+on 2026-11-30), `stream stalled after N chunk(s)…`, or `no response from the
+gateway; last step: …`. The event loop pops the trace when it gives up, so the
+abandoned thread's late answer is not logged a second time.
+
+Probes are capped at `MAX_CONCURRENT_PROBES` (30) in both modes; the timeout
+budget starts when a probe gets its slot. Launching all ~80 at once made the
+gateway drop TLS handshakes and time out healthy models (2026-11-30: 6 of 10
+failures passed when re-probed alone).
+
 ## Tests
 
 - One test class per behaviour, named after the bug it prevents

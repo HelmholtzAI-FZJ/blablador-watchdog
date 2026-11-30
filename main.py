@@ -47,6 +47,99 @@ RUN_ID = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 _failure_log_lock = threading.Lock()
 _DATA_URL_RE = re.compile(r"(data:[\w/+.-]+;base64,)([A-Za-z0-9+/=]{64,})")
 
+# At most this many probes in flight. Starting all ~80 at once made the
+# gateway drop TLS handshakes and stall healthy models past their budget
+# (measured 2026-11-30: 6 of 10 failures passed when re-probed alone).
+MAX_CONCURRENT_PROBES = 30
+MAX_TRACE_EVENTS = 40
+
+
+class ProbeTrace:
+    """What one probe got from the gateway, so a timeout says where it stalled."""
+
+    def __init__(self) -> None:
+        self.start = time.monotonic()
+        self.events: List[str] = []
+        self.chunks = 0
+        self.first_chunk_s: Optional[float] = None
+        self.last_chunk_s: Optional[float] = None
+        self.content = ""
+        self.reasoning_chars = 0
+        self._lock = threading.Lock()
+
+    def _now(self) -> float:
+        return time.monotonic() - self.start
+
+    def event(self, message: str) -> None:
+        with self._lock:
+            if len(self.events) < MAX_TRACE_EVENTS:
+                self.events.append(f"+{self._now():.1f}s {message}")
+
+    def chunk(self, content: Optional[str], reasoning: Optional[str]) -> None:
+        with self._lock:
+            now = self._now()
+            self.chunks += 1
+            if self.first_chunk_s is None:
+                self.first_chunk_s = now
+            self.last_chunk_s = now
+            if content and len(self.content) < 200:
+                self.content += content
+            if reasoning:
+                self.reasoning_chars += len(reasoning)
+
+    def stall_summary(self) -> str:
+        """One line on where a probe that ran out of time had got to."""
+        with self._lock:
+            if self.chunks == 0:
+                if any("headers received" in e for e in self.events):
+                    return "headers received, but no stream chunk ever arrived"
+                if self.events:
+                    return f"no response from the gateway; last step: {self.events[-1]}"
+                return "no request was recorded (probe stuck before sending)"
+            return (
+                f"stream stalled after {self.chunks} chunk(s): first at "
+                f"{self.first_chunk_s:.1f}s, last at {self.last_chunk_s:.1f}s, "
+                f"content so far {self.content[:80]!r}, {self.reasoning_chars} reasoning chars"
+            )
+
+    def as_dict(self) -> Dict:
+        with self._lock:
+            return {
+                "events": list(self.events),
+                "chunks": self.chunks,
+                "first_chunk_s": None if self.first_chunk_s is None else round(self.first_chunk_s, 2),
+                "last_chunk_s": None if self.last_chunk_s is None else round(self.last_chunk_s, 2),
+                "content_so_far": self.content[:200],
+                "reasoning_chars": self.reasoning_chars,
+            }
+
+
+# The probe thread writes its trace through a thread-local; the event loop
+# finds the same trace by (model, endpoint_id) when the probe times out.
+_current_trace = threading.local()
+_probe_traces: Dict[Tuple[str, int], ProbeTrace] = {}
+
+
+def trace_event(message: str) -> None:
+    trace = getattr(_current_trace, "trace", None)
+    if trace is not None:
+        trace.event(message)
+
+
+def trace_chunk(content: Optional[str], reasoning: Optional[str]) -> None:
+    trace = getattr(_current_trace, "trace", None)
+    if trace is not None:
+        trace.chunk(content, reasoning)
+
+
+def timeout_failure(model: str, endpoint_id: int, timeout: float, elapsed: float) -> str:
+    """Log a timed-out probe with its trace and return the report reason."""
+    trace = _probe_traces.pop((model, endpoint_id), None)
+    where = trace.stall_summary() if trace else "probe never started"
+    reason = f"Timeout after {timeout:g}s: {where}"
+    log_failure(model, endpoint_id, reason, elapsed, trace=trace)
+    return reason
+
 # Model list from the previous run, so a model that disappears from the
 # gateway catalog can be reported.
 DEFAULT_MODEL_STATE_PATH = os.path.expanduser("~/.blablador_watchdog/last_models.json")
@@ -141,10 +234,12 @@ def retry_with_exponential_backoff(func):
         delay = INITIAL_DELAY
         
         for attempt in range(MAX_RETRIES + 1):
+            trace_event(f"{getattr(func, '__name__', 'probe')} attempt {attempt + 1}")
             try:
                 return func(*args, **kwargs)
             except Exception as e:
                 last_exception = e
+                trace_event(f"attempt {attempt + 1} raised {type(e).__name__}: {str(e)[:200]}")
                 
                 if attempt == MAX_RETRIES:
                     # Last attempt failed, don't retry
@@ -631,6 +726,10 @@ def consume_completion_stream(stream):
         )
         if isinstance(reasoning, str):
             reasoning_parts.append(reasoning)
+        trace_chunk(
+            content if isinstance(content, str) else None,
+            reasoning if isinstance(reasoning, str) else None,
+        )
 
     return (
         "".join(content_parts).strip(),
@@ -702,7 +801,10 @@ def get_llm_response(prompt, model, endpoint_id: int = 0):
                 kwargs["extra_body"] = {
                     "chat_template_kwargs": {"thinking_effort": "low"},
                 }
-            return client.chat.completions.create(**kwargs)
+            trace_event(f"chat request sent (max_tokens={max_tokens})")
+            stream = client.chat.completions.create(**kwargs)
+            trace_event("response headers received")
+            return stream
 
         response = request_completion(30)
         content, reasoning, finish_reason, tokens_used = consume_completion_stream(response)
@@ -1128,7 +1230,8 @@ def _endpoint_label(endpoint_id: int) -> str:
     return f"Endpoint-{endpoint_id}"
 
 
-def log_failure(model, endpoint_id: int, reason, elapsed=None, model_type=None) -> None:
+def log_failure(model, endpoint_id: int, reason, elapsed=None, model_type=None,
+                trace: Optional[ProbeTrace] = None) -> None:
     """Append one failed probe to the failure log; never raise into the probe."""
     try:
         if model_type is None:
@@ -1145,6 +1248,8 @@ def log_failure(model, endpoint_id: int, reason, elapsed=None, model_type=None) 
         "elapsed_s": round(elapsed, 2) if elapsed is not None else None,
         "reason": shorten_error(detail, MAX_FAILURE_LOG_DETAIL_CHARS),
     }
+    if trace is not None:
+        entry["trace"] = trace.as_dict()
     try:
         path = Path(FAILURE_LOG_PATH)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1178,16 +1283,28 @@ def check_model(model, word, prompt, endpoint_id: int = 0):
     The full reason (up to MAX_FAILURE_LOG_DETAIL_CHARS) goes to the failure log.
     """
     start = time.monotonic()
+    trace = ProbeTrace()
+    _probe_traces[(model, endpoint_id)] = trace
+    _current_trace.trace = trace
     try:
         ok, response, tokens_used = _probe_model(model, word, prompt, endpoint_id)
     except Exception as exc:
         import traceback
-        log_failure(model, endpoint_id, f"Probe crashed: {exc!r}\n{traceback.format_exc()}",
-                    time.monotonic() - start)
+        if _probe_traces.pop((model, endpoint_id), None) is trace:
+            log_failure(model, endpoint_id, f"Probe crashed: {exc!r}\n{traceback.format_exc()}",
+                        time.monotonic() - start, trace=trace)
         raise
+    finally:
+        _current_trace.trace = None
+    # A probe the event loop already gave up on was logged as a timeout;
+    # it popped the trace, so do not log the same probe twice.
+    owned = _probe_traces.get((model, endpoint_id)) is trace
+    if owned:
+        _probe_traces.pop((model, endpoint_id), None)
     if ok:
         return ok, response, tokens_used
-    log_failure(model, endpoint_id, response, time.monotonic() - start)
+    if owned:
+        log_failure(model, endpoint_id, response, time.monotonic() - start, trace=trace)
     return False, shorten_error(str(response)), tokens_used
 
 
@@ -1456,20 +1573,23 @@ class WatchdogApp(App):
                 return -1
             return tokens_per_s
 
+        limit = asyncio.Semaphore(MAX_CONCURRENT_PROBES)
+
         async def check_one(model: str, endpoint_id: int):
-            start = time.monotonic()
-            timeout = model_timeout(model)
-            try:
-                ok, response, tokens_used = await asyncio.wait_for(
-                    to_daemon_thread(check_model, model, word, prompt, endpoint_id),
-                    timeout=timeout,
-                )
-            except asyncio.TimeoutError:
+            async with limit:
+                start = time.monotonic()
+                timeout = model_timeout(model)
+                try:
+                    ok, response, tokens_used = await asyncio.wait_for(
+                        to_daemon_thread(check_model, model, word, prompt, endpoint_id),
+                        timeout=timeout,
+                    )
+                except asyncio.TimeoutError:
+                    elapsed = time.monotonic() - start
+                    reason = timeout_failure(model, endpoint_id, timeout, elapsed)
+                    return model, endpoint_id, False, shorten_error(reason), elapsed, None
                 elapsed = time.monotonic() - start
-                log_failure(model, endpoint_id, f"Timeout after {timeout:g}s", elapsed)
-                return model, endpoint_id, False, f"Timeout after {timeout:g}s", elapsed, None
-            elapsed = time.monotonic() - start
-            return model, endpoint_id, ok, response, elapsed, tokens_used
+                return model, endpoint_id, ok, response, elapsed, tokens_used
 
         tasks = [asyncio.create_task(check_one(model, ep_id)) for model, ep_id in self.models_with_endpoints]
         total = len(tasks)
@@ -1557,21 +1677,24 @@ async def run_quiet():
         print("\n".join(model_list_change_report(previous_models, current_models)))
         return
 
+    limit = asyncio.Semaphore(MAX_CONCURRENT_PROBES)
+
     async def check_one(model: str, endpoint_id: int):
-        start = time.monotonic()
-        timeout = model_timeout(model)
         endpoint_name = ENDPOINTS[endpoint_id]["name"] if endpoint_id < len(ENDPOINTS) else f"Endpoint-{endpoint_id}"
-        try:
-            ok, response, tokens_used = await asyncio.wait_for(
-                to_daemon_thread(check_model, model, word, prompt, endpoint_id),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError:
+        async with limit:
+            start = time.monotonic()
+            timeout = model_timeout(model)
+            try:
+                ok, response, tokens_used = await asyncio.wait_for(
+                    to_daemon_thread(check_model, model, word, prompt, endpoint_id),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                elapsed = time.monotonic() - start
+                reason = timeout_failure(model, endpoint_id, timeout, elapsed)
+                return model, endpoint_name, False, shorten_error(reason), elapsed, None
             elapsed = time.monotonic() - start
-            log_failure(model, endpoint_id, f"Timeout after {timeout:g}s", elapsed)
-            return model, endpoint_name, False, f"Timeout after {timeout:g}s", elapsed, None
-        elapsed = time.monotonic() - start
-        return model, endpoint_name, ok, response, elapsed, tokens_used
+            return model, endpoint_name, ok, response, elapsed, tokens_used
 
     tasks = [asyncio.create_task(check_one(model, ep_id)) for model, ep_id in models_with_endpoints]
     successes = []
