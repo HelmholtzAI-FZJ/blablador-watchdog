@@ -1361,7 +1361,7 @@ class TestTimeoutsSayWhereTheProbeStalled:
 class TestProbeConcurrencyCap:
     """Starting all ~80 probes at once broke TLS handshakes at the gateway."""
 
-    def test_no_more_than_60_probes_in_flight(self):
+    def test_no_more_than_100_probes_in_flight(self):
         import main
         lock = threading.Lock()
         state = {"now": 0, "peak": 0}
@@ -1375,7 +1375,7 @@ class TestProbeConcurrencyCap:
                 state["now"] -= 1
             return True, "potato", 1
 
-        models = [(f"m{i}", 0) for i in range(90)]
+        models = [(f"m{i}", 0) for i in range(130)]
 
         async def scenario():
             with patch("main.check_model", fake_check), \
@@ -1387,5 +1387,5 @@ class TestProbeConcurrencyCap:
                 await main.run_quiet()
 
         asyncio.run(scenario())
-        assert main.MAX_CONCURRENT_PROBES == 60
-        assert state["peak"] == 60
+        assert main.MAX_CONCURRENT_PROBES == 100
+        assert state["peak"] == 100

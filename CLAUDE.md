@@ -213,7 +213,7 @@ on 2026-11-30), `stream stalled after N chunk(s)…`, or `no response from the
 gateway; last step: …`. The event loop pops the trace when it gives up, so the
 abandoned thread's late answer is not logged a second time.
 
-Probes are capped at `MAX_CONCURRENT_PROBES` (60, raised from 30 on Alex's request 2026-11-30) in both modes; the timeout
+Probes are capped at `MAX_CONCURRENT_PROBES` (100, raised from 30 → 60 → 100 on Alex's request 2026-11-30 to load-test the API server) in both modes; the timeout
 budget starts when a probe gets its slot. Launching all ~80 at once made the
 gateway drop TLS handshakes and time out healthy models (2026-11-30: 6 of 10
 failures passed when re-probed alone).
