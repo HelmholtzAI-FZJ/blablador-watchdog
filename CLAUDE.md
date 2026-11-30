@@ -290,3 +290,6 @@ it that way — this repository is public.
 - Never print raw `rate:*` / `user:priority:*` key names: they contain users'
   API tokens. Show only prefixes or resolved e-mails. Never commit e-mails,
   banned domains, or user counts.
+  The model field of a `rate:<token>:<model>:<window>` key is fields 2..n-1 —
+  before 2026-11-30 `throttled` kept field 1, printing the token in the
+  rate-limit rows (and showing the e-mail as the limit).

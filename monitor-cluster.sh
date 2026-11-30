@@ -261,8 +261,9 @@ get_throttled_users() {
         local raw=${key#rate:}
         # Extract user and model from rate:user:model:...key or rate:user:model
         local user=$(echo "$raw" | cut -d':' -f1)
-        # Model is everything except the last field
-        local model=$(echo "$raw" | rev | cut -d':' -f2- | rev)
+        # Model is everything between the user token and the last field.
+        # Never keep the token in it: it is printed.
+        local model=$(echo "$raw" | cut -d':' -f2- | rev | cut -d':' -f2- | rev)
         local current=$($REDIS_CLI GET "$key" 2>/dev/null)
         
         # Skip if not a number
@@ -282,7 +283,7 @@ get_throttled_users() {
         [ -z "$email" ] || [ "$email" = "(nil)" ] && email=""
         # For rate-limited users without throttle keys, we don't know exact expiry
         # so we show "rate_limit" as the remaining info
-        echo "$user|$model|$current|$email|$reason"
+        echo "$user|$model|$current|$email|$reason|$limit"
     done
 }
 
@@ -475,7 +476,7 @@ cmd_throttled() {
     printf "${BLUE}%-*s${NC} | %-*s | %-*s | %-*s | %s${NC}\n" "$email_width" "Email" "$status_width" "Status" "$count_width" "Remaining" "$model_width" "Model" "Reason"
     printf "%$((email_width + status_width + count_width + model_width + 12))s\n" | tr ' ' '-'
     
-    echo "$throttled" | while IFS='|' read -r user model remaining email reason; do
+    echo "$throttled" | while IFS='|' read -r user model remaining email reason limit_val; do
         if [ -z "$email" ]; then
             email=$(get_user_email "$user")
         fi
@@ -490,8 +491,7 @@ cmd_throttled() {
             if [ "$reason" = "throttle_key" ]; then
                 local remaining_display=$(printf "%-${count_width}s" "${remaining}s remaining")
             else
-                # Rate limited: remaining field actually has current count, limit is in field 4
-                local limit_val=$(echo "$throttled" | grep "^$user|" | head -1 | cut -d'|' -f4)
+                # Rate limited: remaining field holds the current count, limit is field 6
                 local remaining_display=$(printf "%-${count_width}s" "count=$remaining / limit=$limit_val")
             fi
             
