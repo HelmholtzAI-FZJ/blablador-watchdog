@@ -50,7 +50,7 @@ _DATA_URL_RE = re.compile(r"(data:[\w/+.-]+;base64,)([A-Za-z0-9+/=]{64,})")
 # At most this many probes in flight. Starting all ~80 at once made the
 # gateway drop TLS handshakes and stall healthy models past their budget
 # (measured 2026-11-30: 6 of 10 failures passed when re-probed alone).
-MAX_CONCURRENT_PROBES = 30
+MAX_CONCURRENT_PROBES = 60
 MAX_TRACE_EVENTS = 40
 
 
