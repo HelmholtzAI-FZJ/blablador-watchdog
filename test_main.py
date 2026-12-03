@@ -1046,6 +1046,76 @@ class TestDotlessAliasThinkingBudget:
         assert create.call_args.kwargs["timeout"] == DEFAULT_MODEL_TIMEOUT
 
 
+class TestMuseSparkReasoningBudget:
+    """Muse-Spark defaults to reasoning_effort=xhigh (512 thinking tokens), and
+    the probe used to report it as stalled although it was healthy.
+
+    Measured 2026-12-03 on the 16-node Booster job 14359408 (vLLM 0.34.0,
+    tp16/pp4, max-num-seqs 8): the 30-token probe attempt always ended
+    finish_reason=length after ~270 reasoning tokens, and the 512-token retry
+    then needed 18-59s, so the probe's total landed at 23-63s under 5-8
+    concurrent requests. With the fleet already at 8 running requests the
+    first stream chunk arrived 45-47s in and the old 70s budget expired
+    mid-retry: "Timeout after 70s: stream stalled after 27 chunk(s)". The
+    engine logged HTTP 200 for every one of those requests and its longest
+    log gap that day was 3 minutes, so nothing on the cluster was broken.
+
+    Two things had to change. The probe needs the slow-thinking budget, and it
+    must ask Muse for low effort with its own key: Muse's chat template reads
+    reasoning_effort (low/medium/high/xhigh -> 8/32/256/512 tokens) and
+    ignores the Qwen thinking_effort key, and it accepts enable_thinking=false
+    without honouring it. Measured at max_tokens=512: reasoning_effort=low
+    answered in 36 completion tokens / 4-7s against 259-280 tokens / 18-39s
+    at the default xhigh. Nested any shallower than chat_template_kwargs the
+    key is silently dropped, so the request body is asserted, not just the
+    result.
+
+    Keep the marker narrow: "muse-spark" matches both the served name
+    "Muse-Spark-Open-816B-A42B - Built with Muse Spark Open" and
+    "alias-muse-spark", and no other model in the catalog today.
+    """
+
+    SERVED = "Muse-Spark-Open-816B-A42B - Built with Muse Spark Open"
+
+    def test_both_muse_spellings_get_the_slow_thinking_budget(self):
+        for model in ("alias-muse-spark", self.SERVED):
+            assert model_timeout(model) == SLOW_REASONING_MODEL_TIMEOUT, model
+
+    @patch("main.client", mock_client)
+    def test_muse_is_asked_for_low_reasoning_effort(self):
+        with patch.object(
+            mock_client.chat.completions, "create", wraps=mock_client.chat.completions.create
+        ) as create:
+            get_llm_response("test", "alias-muse-spark")
+
+        # reasoning_effort, not thinking_effort: Muse ignores the Qwen key.
+        assert create.call_args.kwargs["extra_body"] == {
+            "chat_template_kwargs": {"reasoning_effort": "low"}
+        }
+        assert create.call_args.kwargs["timeout"] == SLOW_REASONING_MODEL_TIMEOUT
+
+    @patch("main.client", mock_client)
+    def test_qwen_still_gets_its_own_effort_key(self):
+        with patch.object(
+            mock_client.chat.completions, "create", wraps=mock_client.chat.completions.create
+        ) as create:
+            get_llm_response("test", "alias-qwen38-27b")
+
+        assert create.call_args.kwargs["extra_body"] == {
+            "chat_template_kwargs": {"thinking_effort": "low"}
+        }
+
+    @patch("main.client", mock_client)
+    def test_other_models_get_no_muse_effort_key(self):
+        with patch.object(
+            mock_client.chat.completions, "create", wraps=mock_client.chat.completions.create
+        ) as create:
+            get_llm_response("test", "alias-fast")
+
+        assert "extra_body" not in create.call_args.kwargs
+        assert create.call_args.kwargs["timeout"] == DEFAULT_MODEL_TIMEOUT
+
+
 class TestMetadataLessSpecialModels:
     """The gateway (2026-10-21) serves alias-clef and alias-video with no
     metadata at all, so both fell through to the potato chat prompt: clef

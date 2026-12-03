@@ -154,6 +154,10 @@ def model_timeout(model: str) -> float:
         # probe may need its 512-token truncation retry, which can exceed 70s
         # on the distributed Booster deployment even when it is healthy.
         return SLOW_REASONING_MODEL_TIMEOUT
+    if "muse-spark" in normalized:
+        # Muse defaults to reasoning_effort=xhigh (512 thinking tokens) and its
+        # 512-token retry can take 20-60s on its own. See MUSE_REASONING_EFFORT.
+        return SLOW_REASONING_MODEL_TIMEOUT
     if needs_low_reasoning(model):
         # Thinking models spend tokens before answering; 70s is too tight.
         return SLOW_REASONING_MODEL_TIMEOUT
@@ -169,7 +173,21 @@ LOW_REASONING_ONLY = (
     "alias-qwen-trillion",  # alias to the 2.4T
     "alias-qwen-huge",
     "alias-huge",
+    "muse-spark",    # both the served name and alias-muse-spark
 )
+
+
+# Muse's chat template starts at reasoning_effort=xhigh, i.e. 512 thinking
+# tokens before the answer. Measured 2026-12-03 on alias-muse-spark at
+# max_tokens=30: ~270 reasoning tokens behind 5-8 concurrent requests, so the
+# probe's 30-token attempt was always truncated and the 512-token retry needed
+# 20-60s on top of it - past the old 70s budget, which is why it reported
+# "stream stalled after 27 chunk(s)" although the engine answered 200 every
+# time. Asking for "low" (8 thinking tokens) drops the same answer to 36
+# completion tokens in 4-7s. The reasoning_effort key must be nested in
+# chat_template_kwargs: it is silently ignored at the top level of the request,
+# and Muse accepts enable_thinking=false without honouring it.
+MUSE_REASONING_EFFORT = "low"
 
 
 def needs_low_reasoning(model: str) -> bool:
@@ -789,8 +807,14 @@ def get_llm_response(prompt, model, endpoint_id: int = 0):
             if needs_low_reasoning(model):
                 # Must be checked BEFORE supports_thinking_toggle: names like
                 # "Qwen3.8-2.4T" contain "qwen3" but reject enable_thinking.
+                # The Qwen family names the knob thinking_effort; Muse's chat
+                # template names it reasoning_effort and ignores the Qwen key.
+                effort_key = (
+                    "reasoning_effort" if "muse-spark" in model.lower()
+                    else "thinking_effort"
+                )
                 kwargs["extra_body"] = {
-                    "chat_template_kwargs": {"thinking_effort": "low"},
+                    "chat_template_kwargs": {effort_key: MUSE_REASONING_EFFORT},
                 }
             elif supports_thinking_toggle(model):
                 kwargs["extra_body"] = {

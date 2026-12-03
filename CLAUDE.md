@@ -151,6 +151,45 @@ succeed on either.
 Check `needs_low_reasoning()` **before** `supports_thinking_toggle()`: names
 like `Qwen3.8-2.4T` contain `qwen3` but reject `enable_thinking`.
 
+### The knob has a different name per model family
+
+The key inside `chat_template_kwargs` is named by each model's chat template,
+and a wrong key is **silently ignored** — HTTP 200, no error, full thinking.
+So never assume one key fits all:
+
+| Family | Key | Values (thinking tokens) |
+|---|---|---|
+| Qwen 3.8 / Kimi K3 | `thinking_effort` | `low` |
+| Muse-Spark | `reasoning_effort` | `low`/`medium`/`high`/`xhigh` → 8/32/256/512 |
+
+`get_llm_response()` picks the key by model name (`reasoning_effort` when
+`muse-spark` is in the name, `thinking_effort` otherwise). Muse also accepts
+`enable_thinking: false` **without honouring it**, and ignores
+`reasoning_effort` at the top level of the request body — it must be nested in
+`chat_template_kwargs`. Verify a new knob by measuring `completion_tokens`
+(with `completion_tokens_details.reasoning_tokens`), not by trusting the 200.
+
+#### Muse-Spark: measured evidence (2026-12-03)
+
+Muse's template defaults to `xhigh`. On Booster job `14359408` (16 nodes,
+tp16/pp4, `max-num-seqs 8`) with 5–8 requests already running:
+
+- `max_tokens=512`, default: 259–280 completion tokens (247–268 of them
+  reasoning), 18–39 s.
+- `max_tokens=512`, `reasoning_effort=low`: 36 completion tokens (24
+  reasoning), 4–7 s.
+- `max_tokens=30` is **always** `finish_reason=length` with content `''`
+  (27–270 reasoning tokens). At `low` it still truncates but costs only
+  4.2–4.5 s, so the probe's 512-token retry that follows stays cheap.
+
+Before the fix the probe's 30-token attempt spent ~270 reasoning tokens, the
+512-token retry needed 45–59 s, and the 70 s budget expired mid-retry:
+`Timeout after 70s: stream stalled after 27 chunk(s): first at 45.0s`. The
+engine had answered **200** to all 25112 requests and its longest log gap that
+day was 3 minutes — a false alarm, not a cluster fault, so rule out a
+reasoning budget before paging anyone about a Booster model. After the fix the
+same probe passes in 9–29 s, eight times out of eight.
+
 ### Truncation is not a wrong answer
 
 The probe asks for 30 tokens first. A thinking model can spend all of them on
@@ -267,6 +306,35 @@ a `VAR=` assignment in the script, a lone trailing `)` stripped, and every
 match is tried until one passes `is_valid_model_name()`. Fleet launchers that
 serve several models from a loop report their `FLEET_MODEL`
 (`trustllm-v2-8b-fleet`).
+
+## Debugging a Booster model (SSH runbook)
+
+Alex asks "why is X failing" when the dashboard is red. Most of the time the
+cluster is fine and the probe is wrong — work through this order before
+changing anything. Full recipe with the exact commands: skill
+`control-blaglador-booster`.
+
+```bash
+ssh booster 'hostname'                       # jwlogin22.juwels, user strube1
+F=/p/project1/atmlaml/strube1/blablador-fleet   # launchers/ logs/ status.json
+```
+
+| Question | Command |
+|---|---|
+| Is a job up? | `squeue -u $USER -o "%.10i\|%.9T\|%M\|%R\|%j" \| grep -i <model>` |
+| Which nodes / head? | `%R` column; first node is the head |
+| What did it say? | `$F/logs/<model>/<JOBID>/slurm.out` |
+| Probe from inside | `srun --jobid=<JOBID> --overlap --nodes=1 --ntasks=1 -w <head> bash -c "curl -s localhost:<port>/metrics"` |
+
+- Nodes are not DNS-resolvable from outside: reach one only through `srun`.
+  That call costs a scheduler round-trip (~16 s TTFT while held) — not a fault.
+- `JobHeldUser` / `Priority` / `Resources` on a *second* `<model>-01` job is the
+  fleet's standby copy, not a problem.
+- Triage signals that mean **healthy**: `grep -c "200 OK"` rising, log gaps of
+  seconds to ~3 min, `num_requests_waiting` 0, KV cache well under 100%.
+- `.venv/bin/python main.py --failures` gives the probe's own `trace` (chunks,
+  first/last chunk time). `stream stalled after N chunk(s): first at 45.0s`
+  with a clean engine log is a watchdog timeout, not a dead model.
 
 ## Gateway user monitoring (`monitor-cluster.sh`)
 
