@@ -66,6 +66,7 @@ dispatches. Never send the potato chat prompt to a non-chat model.
 | `image` | `qwen-image`, `flux`, `alias-image`, `task_type`/pipeline image | `POST /v1/images/generations`: one real 50x50, 4-step render (alias-image snaps it to 32x32) of "a potato"; decoded `b64_json` must be PNG/JPEG/WebP/GIF |
 | `molecular` | `MOLECULAR_MODELS` (the five BioPortal aliases) or metadata `capabilities.molecular_jobs` | `POST /v1/responses` with `input` as a JSON *string* `{"action": "queue"}`; the reply must carry a `molecular_job` whose `object` is `molecular.queue` **and** `model_workers_ready > 0` |
 | `commands` | `COMMAND_MODELS` (`vggt-omega-1b`, `alias-visual-geometry`), metadata `owned_by: vggt` or `capabilities.commands` | `POST /v1/chat/completions` whose single user message is the *command* `queue`; `content` must parse to `{"queue": {...}}` |
+| `cell` | `cellgemma` in name (spaces ignored: `alias-cellgemma`, `CellGemma E4B - …`) | `/v1/chat/completions` with `max_tokens` 32; reply must hold ≥3 signed gene symbols (`+MAP2K4 -RPLP1`). Truncation is expected — CellGemma (DeepMind single-cell perturbation model) never answers in words and never stops; before 2026-12-11 it failed every run with `Truncated output after 512 tokens` |
 
 Evidence for the rerank route on `api.blablador.fz-juelich.de`
 (`alias-qwen3-{4b,8b}-reranking`): chat completions → 404, embeddings → 500,

@@ -1459,3 +1459,45 @@ class TestProbeConcurrencyCap:
         asyncio.run(scenario())
         assert main.MAX_CONCURRENT_PROBES == 100
         assert state["peak"] == 100
+
+
+class TestCellGemmaGeneOutput:
+    """CellGemma (alias-cellgemma, "CellGemma E4B - single-cell perturbation
+    response") answers every prompt with signed gene symbols ("+MAP2K4 -RPLP1
+    ...") and never stops: the chat probe reported "Truncated output after 512
+    tokens" on every run although the model was healthy."""
+
+    def test_models_are_detected(self):
+        with patch("main.ENDPOINTS", [job_endpoint()]):
+            assert detect_model_type("alias-cellgemma", 0) == "cell"
+            assert detect_model_type(
+                "CellGemma E4B - single-cell perturbation response (Google DeepMind)", 0
+            ) == "cell"
+
+    @staticmethod
+    def answered(content):
+        reply = MagicMock(status_code=200, is_success=True)
+        reply.json.return_value = {
+            "choices": [{"index": 0, "finish_reason": "length",
+                         "message": {"role": "assistant", "content": content}}],
+            "usage": {"completion_tokens": 32},
+        }
+        return reply
+
+    def test_truncated_gene_list_is_healthy_and_budget_is_small(self):
+        with patch("main.ENDPOINTS", [job_endpoint()]), patch(
+            "main.httpx.post", return_value=self.answered("+MAP2K4 -RPLP1 +SUSD5 -RPS24 +TNF")
+        ) as post:
+            ok, response, _ = check_model("alias-cellgemma", "potato", "prompt", 0)
+        assert ok, response
+        assert post.call_args.args[0].endswith("/chat/completions")
+        assert post.call_args.kwargs["json"]["max_tokens"] == 32
+        assert "genes" in response
+
+    def test_prose_is_a_failure(self):
+        with patch("main.ENDPOINTS", [job_endpoint()]), patch(
+            "main.httpx.post", return_value=self.answered("I am a helpful assistant.")
+        ):
+            ok, response, _ = check_model("alias-cellgemma", "potato", "prompt", 0)
+        assert not ok
+        assert "Not a gene list" in response

@@ -458,6 +458,14 @@ MOLECULAR_MODELS = frozenset({
 COMMAND_MODELS = frozenset({"vggt-omega-1b", "alias-visual-geometry"})
 GEOMETRY_QUEUE_COMMAND = "queue"
 
+# CellGemma (Google DeepMind) predicts single-cell perturbation responses: any
+# prompt is answered with signed gene symbols ("+MAP2K4 -RPLP1 ..."), never
+# words, so the potato check can never pass. 512 tokens are all genes.
+CELL_MARKER = "cellgemma"
+CELL_PROBE_MAX_TOKENS = 32
+CELL_MIN_GENES = 3
+CELL_GENE_TOKEN = re.compile(r"^[+-][A-Z0-9][A-Za-z0-9.\-]*$")
+
 
 def is_embedding_model(model):
     if "embedding" in model.lower():
@@ -521,6 +529,8 @@ def detect_model_type(model: str, endpoint_id: int = 0) -> str:
         return "molecular"
     if is_command_model(model, endpoint_id):
         return "commands"
+    if CELL_MARKER in model_lower.replace(" ", ""):
+        return "cell"
     # alias-clef answers no chat route; the catalog only advertises its own
     # decision route (capabilities ["systemone"], decision_endpoint).
     # The gateway sometimes serves the catalog without that metadata, so the
@@ -1228,6 +1238,39 @@ def get_geometry_response(model: str, endpoint_id: int = 0):
         return f"An error occurred: {error}", None
 
 
+def get_cell_response(model: str, endpoint_id: int = 0):
+    """CellGemma answers with signed gene symbols; a short run of them is health.
+
+    Truncation is expected (it never stops on its own), so finish_reason is
+    ignored and only the shape of the tokens is checked.
+    """
+    try:
+        base_url, headers = _endpoint_request_config(endpoint_id)
+        response = httpx.post(
+            f"{base_url}/chat/completions",
+            headers={**headers, "Content-Type": "application/json"},
+            json={
+                "model": model,
+                "stream": False,
+                "max_tokens": CELL_PROBE_MAX_TOKENS,
+                "messages": [{"role": "user", "content": "potato"}],
+            },
+            timeout=GEOMETRY_PROBE_TIMEOUT,
+        )
+        response.raise_for_status()
+        body = response.json() or {}
+        choices = body.get("choices") or []
+        message = choices[0].get("message") if choices and isinstance(choices[0], dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        genes = [t for t in str(content or "").split() if CELL_GENE_TOKEN.match(t)]
+        if len(genes) < CELL_MIN_GENES:
+            return f"An error occurred: Not a gene list: {str(content)[:100]!r}", None
+        tokens = (body.get("usage") or {}).get("completion_tokens")
+        return f"gene list: {' '.join(genes[:3])} ... ({len(genes)} genes)", tokens
+    except Exception as error:
+        return f"An error occurred: {error}", None
+
+
 def geometry_queue(content):
     """Pull the queue object out of a command reply ("{...}"), else None."""
     if not isinstance(content, str) or not content.strip():
@@ -1386,6 +1429,10 @@ def _probe_model(model, word, prompt, endpoint_id: int = 0):
 
     if model_type == "commands":
         response, tokens_used = get_geometry_response(model, endpoint_id)
+        return not response.startswith("An error occurred:"), response, tokens_used
+
+    if model_type == "cell":
+        response, tokens_used = get_cell_response(model, endpoint_id)
         return not response.startswith("An error occurred:"), response, tokens_used
 
     response, tokens_used = get_llm_response(prompt, model, endpoint_id)
