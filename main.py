@@ -779,7 +779,7 @@ def get_llm_response(prompt, model, endpoint_id: int = 0):
                 "qwen3" in m.lower()
                 or "alias-code" in m.lower()  # Qwen3-Coder
                 or "alias-large" in m.lower()  # Qwen3-based
-                or "alias-mis" in m.lower()   # Qwen3-based
+                or m.lower() == "alias-mis"  # Qwen3 alias, not alias-mistral5-*
             )
             
         def supports_thinking_toggle(m):

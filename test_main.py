@@ -154,6 +154,21 @@ def test_get_llm_response_requests_streaming():
 
 
 @patch("main.client", mock_client)
+def test_mistral_aliases_do_not_get_qwen_template_options():
+    for model in ("alias-mistral5-flash", "alias-mistral5-nano", "alias-mis"):
+        with patch.object(
+            mock_client.chat.completions, "create", wraps=mock_client.chat.completions.create
+        ) as create:
+            get_llm_response("test", model)
+        body = create.call_args.kwargs.get("extra_body", {})
+        if model == "alias-mis":
+            assert body["chat_template_kwargs"] == {"enable_thinking": False}
+        else:
+            assert "chat_template_kwargs" not in body
+            assert "chat_template" not in body
+
+
+@patch("main.client", mock_client)
 def test_kimi_k3_uses_low_thinking_effort():
     with patch.object(
         mock_client.chat.completions, "create", wraps=mock_client.chat.completions.create
